@@ -25,7 +25,7 @@ jobs:
         with:
           run-id: ${{ github.event.workflow_run.id || inputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          pattern: '{mesa-d3d10umd-panfrost-arm64,vdectest-arm64}'
+          pattern: '{mesa-d3d10umd-panfrost-arm64,mesa-d3d10umd-panfrost-x64,mesa-d3d10umd-panfrost-x86,vdectest-arm64}'
           path: art
       - name: Rama binarios
         env:
@@ -35,6 +35,7 @@ jobs:
           mkdir pub && cd pub
           git init -q -b binarios
           cp -r ../art/* .
+          find . -name '*.pdb' -delete
           find . -type f | sort > CONTENIDO.txt
           sha256sum $(find . -type f -name '*.dll' -o -type f -name '*.exe') >> CONTENIDO.txt || true
           echo "corrida $RUN, commit $SHA" > ORIGEN.txt
