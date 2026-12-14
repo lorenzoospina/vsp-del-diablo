@@ -1,0 +1,106 @@
+diff --git a/src/gallium/frontends/d3d10umd/Debug.cpp b/src/gallium/frontends/d3d10umd/Debug.cpp
+index e5b307b..f4a7e8d 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.cpp
++++ b/src/gallium/frontends/d3d10umd/Debug.cpp
+@@ -221,8 +221,36 @@ DebugLogFile(void)
+ }
+ 
+ 
+-void
+-DebugPrintf(const char *format, ...)
++/*
++ * Whether the file log is on: looked at once per process. With it off (the
++ * usual case: C:\mali\log\off) DebugPrintf returns before anything else,
++ * as the hand-patched maliumd of 2026-12-09 did (its DebugPrintf was a bare
++ * ret): dwm.exe draws on a thread with a 128 KB stack, every shader used to
++ * send its whole TGSI through here line by line, and each line cost a 4 KB
++ * buffer and an OutputDebugStringA. The desktop crawled (Galaxy Tab A8,
++ * 2026-12-14). The first call still runs DebugLogFile once, which pins this
++ * DLL and installs the exception handler (consent.exe, LogonUI.exe).
++ */
++static volatile LONG debug_on = -1;
++
++int
++DebugLogOn(void)
++{
++   LONG on = debug_on;
++
++   if (on < 0) {
++      on = GetFileAttributesA("C:\\mali\\log") != INVALID_FILE_ATTRIBUTES &&
++           GetFileAttributesA("C:\\mali\\log\\off") == INVALID_FILE_ATTRIBUTES;
++      InterlockedExchange(&debug_on, on);
++      if (!on)
++         (void)DebugLogFile();       /* the pin and the handler, once */
++   }
++   return (int)on;
++}
++
++/* The work, in a frame of its own: a caller with the log off never touches the 4 KB. */
++static __declspec(noinline) void
++DebugVPrintf(const char *format, va_list ap)
+ {
+     char buf[4096];
+     int off, len;
+@@ -231,10 +259,7 @@ DebugPrintf(const char *format, ...)
+     off = snprintf(buf, sizeof buf, "%10lu %5lu ", (unsigned long)GetTickCount(),
+                    (unsigned long)GetCurrentThreadId());
+ 
+-    va_list ap;
+-    va_start(ap, format);
+     len = vsnprintf(buf + off, sizeof buf - off, format, ap);
+-    va_end(ap);
+ 
+     OutputDebugStringA(buf + off);
+ 
+@@ -248,6 +273,19 @@ DebugPrintf(const char *format, ...)
+ }
+ 
+ 
++void
++DebugPrintf(const char *format, ...)
++{
++    va_list ap;
++
++    if (!DebugLogOn())
++       return;
++    va_start(ap, format);
++    DebugVPrintf(format, ap);
++    va_end(ap);
++}
++
++
+ /*
+  * The slow-operation log (util/mali_slow.h): one line for each operation
+  * that took longer than a threshold, in C:\mali\slow\<exe>-<pid>.txt.
+diff --git a/src/gallium/frontends/d3d10umd/Debug.h b/src/gallium/frontends/d3d10umd/Debug.h
+index 245db8a..26658ac 100644
+--- a/src/gallium/frontends/d3d10umd/Debug.h
++++ b/src/gallium/frontends/d3d10umd/Debug.h
+@@ -36,6 +36,11 @@ void st_debug_parse(void);
+ void
+ DebugPrintf(const char *format, ...);
+ 
++/* Nonzero when the file log is on (C:\mali\log exists, no "off" file in it), looked at once per
++ * process. Off, DebugPrintf returns at once: dwm.exe's render thread has a 128 KB stack. */
++int
++DebugLogOn(void);
++
+ 
+ void
+ CheckHResult(HRESULT hr, const char *function, unsigned line);
+diff --git a/src/gallium/frontends/d3d10umd/ShaderTGSI.c b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+index 1dfe114..8c3cb9f 100644
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -2448,8 +2448,9 @@ Shader_tgsi_translate(const unsigned *code,
+ 
+    /* The TGSI of every shader, to the file log (DebugPrintf writes there
+     * while C:\\mali\\log exists): when the driver's TGSI-to-NIR step rejects
+-    * one, this is what it was given. */
+-   if (tokens) {
++    * one, this is what it was given. Only with the log on: tgsi_dump_str and
++    * a line each cost dwm.exe's small stack and the desktop its speed. */
++   if (tokens && DebugLogOn()) {
+       const size_t size = 65536;
+       char *text = (char *)malloc(size);
+       if (text) {
