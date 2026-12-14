@@ -45,6 +45,7 @@ typedef struct {
     PVOID vacia; PHYSICAL_ADDRESS vacia_pa;
     PMDL mdl[16]; ULONG mdl_pag[16], mdl_n[16]; PUCHAR mdl_va[16]; ULONG mdl_off[16];
     ULONG sig;
+    PFILE_OBJECT duenio;    /* el handle que mapeo memoria: solo el usa el VSP y solo su cierre desmapea */
     ULONG sombra[0x4000 / 4]; UCHAR sombra_ok[0x4000 / 4];   /* ultimo valor escrito por registro (se invalida al encender) */
 } DEV;
 static DEV G;
@@ -254,7 +255,7 @@ static NTSTATUS AbrirCerrar(PDEVICE_OBJECT o, PIRP irp)
     PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(irp); NTSTATUS st = STATUS_SUCCESS; UNREFERENCED_PARAMETER(o);
     ExAcquireFastMutex(&G.lock);
     if (s->MajorFunction == IRP_MJ_CREATE) { if (G.abiertos++ == 0) { st = Encender(); if (NT_SUCCESS(st)) { Resetear(); ExSetTimerResolution(10000, TRUE); } else G.abiertos--; } }
-    else if (s->MajorFunction == IRP_MJ_CLEANUP) DesmapearTodo();
+    else if (s->MajorFunction == IRP_MJ_CLEANUP) { if (s->FileObject == G.duenio) { DesmapearTodo(); G.duenio = NULL; } }
     else if (s->MajorFunction == IRP_MJ_CLOSE) { if (G.abiertos && --G.abiertos == 0) { Apagar(); ExSetTimerResolution(0, FALSE); } }
     ExReleaseFastMutex(&G.lock);
     return Fin(irp, st, 0);
@@ -265,10 +266,14 @@ static NTSTATUS Control(PDEVICE_OBJECT o, PIRP irp)
     ULONG in = s->Parameters.DeviceIoControl.InputBufferLength, out = s->Parameters.DeviceIoControl.OutputBufferLength;
     NTSTATUS st = STATUS_INVALID_DEVICE_REQUEST; ULONG_PTR info = 0; UNREFERENCED_PARAMETER(o);
     ExAcquireFastMutex(&G.lock);
+    if (G.duenio && G.duenio != s->FileObject && s->Parameters.DeviceIoControl.IoControlCode != IOCTL_VSP_INFO) {
+        ExReleaseFastMutex(&G.lock);                 /* otro handle esta usando el VSP */
+        return Fin(irp, STATUS_DEVICE_BUSY, 0);
+    }
     switch (s->Parameters.DeviceIoControl.IoControlCode) {
     case IOCTL_VSP_MAPEAR:
         if (in < sizeof(VSP_MAPEO) || out < sizeof(VSP_MAPEO)) { st = STATUS_BUFFER_TOO_SMALL; break; }
-        st = Mapear((VSP_MAPEO *)b); info = sizeof(VSP_MAPEO); break;
+        st = Mapear((VSP_MAPEO *)b); info = sizeof(VSP_MAPEO); if (NT_SUCCESS(st)) G.duenio = s->FileObject; break;
     case IOCTL_VSP_EJECUTAR:
         if (in < sizeof(VSP_TRABAJO) || out < 4 || !G.encendido) { st = STATUS_INVALID_PARAMETER; break; }
         { ULONG *raw = (ULONG *)b; ULONG r0; st = Ejecutar((VSP_TRABAJO *)b, &r0); raw[0] = r0; info = 24 * 4; } break;
