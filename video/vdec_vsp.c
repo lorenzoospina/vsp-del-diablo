@@ -19,28 +19,31 @@
 #include "../vsp/lib/vsp_h264_dxva.c"
 
 
+#include "vsp_kmd.h"
+
 #define VSPB_STREAM   (4u << 20)            /* buffer de bitstream: un slice cada vez */
 #define VSPB_GRUPO    4u                    /* superficies por mapeo (el driver admite 16 mapeos) */
 #define VSPB_GRUPOS   (VSP_DXVA_MAX_SURF / VSPB_GRUPO)
 
-#ifdef _WIN32
-/* CTL_CODE(FILE_DEVICE_UNKNOWN, 0x900 + n, METHOD_BUFFERED, FILE_ANY_ACCESS), sin depender de winioctl.h */
-#define VSPB_CTL(n) ((DWORD)((0x22u << 16) | ((0x900u + (n)) << 2)))
-#endif
+/* las estructuras de winsocvsp.h, con tipos de tamano fijo (ULONG = 4 bytes en Windows) */
+typedef struct { uint64_t va; uint32_t largo, iova; } vspb_mapeo;
+typedef struct { uint32_t iova, largo, op; } vspb_cache;
+typedef struct { uint32_t n, banderas; uint16_t off[VSP_MAX_ESCRITURAS]; uint32_t val[VSP_MAX_ESCRITURAS]; } vspb_trabajo;
 
-typedef struct { unsigned long long va; unsigned long largo, iova; } vspb_mapeo;   /* = VSP_MAPEO */
-typedef struct { unsigned long iova, largo, op; } vspb_cache;                       /* = VSP_CACHE_OP */
-typedef struct { unsigned long n, banderas; unsigned short off[VSP_MAX_ESCRITURAS]; unsigned long val[VSP_MAX_ESCRITURAS]; } vspb_trabajo;
+typedef char vspb_chk_trabajo[sizeof(vspb_trabajo) == VSP_KMD_TRABAJO_SIZE ? 1 : -1];
+typedef char vspb_chk_mapeo[sizeof(vspb_mapeo) == VSP_KMD_MAPEO_SIZE ? 1 : -1];
 
 typedef struct vspb_region { uint8_t *cpu; uint32_t iova, tam; } vspb_region;
 
 typedef struct vsp_be {
 #ifdef _WIN32
-    HANDLE dev;
+    HANDLE dev;                             /* camino directo */
 #endif
+    int abierto;
     VspDxva x;
     VspEscrituras esc;
     vspb_trabajo trab;
+    VSP_KMD_CALL call;                      /* camino por maliwddm */
     vspb_region strm, grupo[VSPB_GRUPOS];
     uint32_t w_mbs, h_mbs, tam_y, tam_nv12, tam_mv, tam_slot;
     VspSlotDir surf[VSP_DXVA_MAX_SURF];
@@ -49,6 +52,8 @@ typedef struct vsp_be {
 } vsp_be;
 
 static int g_vsp_fake = -1;
+static int g_vsp_via;                       /* 0 nada, 1 maliwddm (MW_ESCAPE_VSP_CALL), 2 \\.\WinsocVsp directo */
+static volatile long g_vsp_en_uso;          /* un decodificador VSP por proceso (WinsocVsp es exclusivo) */
 
 static int vspb_es_fake(void)
 {
@@ -59,35 +64,155 @@ static int vspb_es_fake(void)
     return g_vsp_fake;
 }
 
-/* Existe el VSP? (sin dejarlo abierto: el driver lo enciende al abrir y lo apaga al cerrar) */
+#ifdef _WIN32
+typedef LONG (APIENTRY *vspb_kmt_fn)(void *);
+static struct {
+    vspb_kmt_fn enum2, create_device, escape, close_adapter;
+    D3DKMT_HANDLE adapter, device;
+} g_vk;
+
+static vspb_kmt_fn vspb_kmt(const char *name)
+{
+    HMODULE g = GetModuleHandleA("gdi32.dll");
+    if (!g)
+        g = LoadLibraryA("gdi32.dll");
+    return g ? (vspb_kmt_fn)(void *)GetProcAddress(g, name) : NULL;
+}
+
+static long vspb_escape(D3DKMT_HANDLE adapter, D3DKMT_HANDLE device, VSP_KMD_CALL *c)
+{
+    D3DKMT_ESCAPE e;
+    memset(&e, 0, sizeof(e));
+    e.hAdapter = adapter;
+    e.hDevice = device;
+    e.Type = D3DKMT_ESCAPE_DRIVERPRIVATE;
+    e.pPrivateDriverData = c;
+    e.PrivateDriverDataSize = (UINT)sizeof(*c);
+    return (long)g_vk.escape(&e);
+}
+
+/* maliwddm ofrece el VSP? (sonda en cada adaptador; el que responde queda abierto con un dispositivo propio) */
+static int vspb_kmd_abrir(void)
+{
+    D3DKMT_ADAPTERINFO info[16];
+    D3DKMT_ENUMADAPTERS2 en;
+    D3DKMT_CREATEDEVICE cd;
+    VSP_KMD_CALL *c;
+    ULONG i;
+    int ok = 0;
+
+    g_vk.enum2 = vspb_kmt("D3DKMTEnumAdapters2");
+    g_vk.create_device = vspb_kmt("D3DKMTCreateDevice");
+    g_vk.escape = vspb_kmt("D3DKMTEscape");
+    g_vk.close_adapter = vspb_kmt("D3DKMTCloseAdapter");
+    if (!g_vk.enum2 || !g_vk.create_device || !g_vk.escape)
+        return 0;
+    memset(&en, 0, sizeof(en));
+    en.NumAdapters = 16;
+    en.pAdapters = info;
+    if (g_vk.enum2(&en) < 0)
+        return 0;
+    c = (VSP_KMD_CALL *)calloc(1, sizeof(*c));
+    for (i = 0; i < en.NumAdapters; i++) {
+        if (!ok && c) {
+            memset(c, 0, sizeof(*c));
+            c->Code = MW_ESCAPE_VSP_CALL;
+            c->Version = VSP_KMD_VERSION;
+            c->Ioctl = VSP_KMD_PROBE;
+            if (vspb_escape(info[i].hAdapter, 0, c) >= 0 && c->Magic == VSP_KMD_MAGIC &&
+                c->Returned >= sizeof(VSP_KMD_INFO) && ((const VSP_KMD_INFO *)(const void *)c->Data)->On) {
+                memset(&cd, 0, sizeof(cd));
+                cd.hAdapter = info[i].hAdapter;
+                if (g_vk.create_device(&cd) >= 0 && cd.hDevice) {
+                    g_vk.adapter = info[i].hAdapter;
+                    g_vk.device = cd.hDevice;
+                    ok = 1;
+                    continue;               /* este adaptador queda abierto */
+                }
+            }
+        }
+        if (g_vk.close_adapter) {
+            D3DKMT_CLOSEADAPTER ca;
+            ca.hAdapter = info[i].hAdapter;
+            (void)g_vk.close_adapter(&ca);
+        }
+    }
+    free(c);
+    return ok;
+}
+#endif
+
+/* Hay VSP? Primero por maliwddm (sirve tambien en el sandbox de Chrome/Edge); si no, \\.\WinsocVsp directo
+ * (sin dejarlo abierto: el driver lo enciende al abrir y lo apaga al cerrar). */
 static int vspb_existe(void)
 {
     if (vspb_es_fake())
         return 1;
 #ifdef _WIN32
     {
-        HANDLE h = CreateFileW(L"\\\\.\\WinsocVsp", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
-        if (h == INVALID_HANDLE_VALUE)
-            return 0;
-        CloseHandle(h);
-        return 1;
+        const char *via = getenv("D3D10UMD_VSP_PATH");          /* "directo" o "kmd" para probar uno solo */
+        if (!(via && !strcmp(via, "directo")) && vspb_kmd_abrir()) {
+            g_vsp_via = 1;
+            return 1;
+        }
+        if (!(via && !strcmp(via, "kmd"))) {
+            HANDLE h = CreateFileW(L"\\\\.\\WinsocVsp", 0, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                CloseHandle(h);
+                g_vsp_via = 2;
+                return 1;
+            }
+        }
+        return 0;
     }
 #else
     return 0;
 #endif
 }
 
-static void vspb_cache_op(vsp_be *b, uint32_t iova, uint32_t largo, uint32_t op)
+/* Una llamada a WinsocVsp por el camino en uso: 0 bien, si no el error (Win32 o NTSTATUS). */
+static unsigned vspb_llamar(vsp_be *b, uint32_t code, const void *in, uint32_t in_size, void *out, uint32_t out_size)
 {
 #ifdef _WIN32
-    if (!vspb_es_fake()) {
-        vspb_cache c;
-        DWORD r;
-        c.iova = iova; c.largo = largo; c.op = op;          /* 1: limpiar (CPU -> VSP), 2: invalidar (VSP -> CPU) */
-        DeviceIoControl(b->dev, VSPB_CTL(5), &c, sizeof(c), NULL, 0, &r, NULL);
+    if (g_vsp_via == 1) {
+        VSP_KMD_CALL *c = &b->call;
+        c->Code = MW_ESCAPE_VSP_CALL;
+        c->Version = VSP_KMD_VERSION;
+        c->Ioctl = code;
+        c->InSize = in_size;
+        c->OutSize = out_size;
+        c->Returned = 0;
+        c->Status = -1;
+        c->Magic = 0;
+        if (in_size)
+            memcpy(c->Data, in, in_size);
+        if (vspb_escape(g_vk.adapter, g_vk.device, c) < 0 || c->Magic != VSP_KMD_MAGIC)
+            return 0xE0000001u;
+        if (c->Status < 0)
+            return (unsigned)c->Status;
+        if (out_size && c->Returned)
+            memcpy(out, c->Data, c->Returned < out_size ? c->Returned : out_size);
+        return 0;
     }
+    {
+        DWORD got = 0;
+        if (!DeviceIoControl(b->dev, code, (void *)in, in_size, out, out_size, &got, NULL))
+            return (unsigned)GetLastError();
+        return 0;
+    }
+#else
+    (void)b; (void)code; (void)in; (void)in_size; (void)out; (void)out_size;
+    return 1;
 #endif
-    (void)b; (void)iova; (void)largo; (void)op;
+}
+
+static void vspb_cache_op(vsp_be *b, uint32_t iova, uint32_t largo, uint32_t op)
+{
+    vspb_cache c;
+    if (vspb_es_fake())
+        return;
+    c.iova = iova; c.largo = largo; c.op = op;          /* 1: limpiar (CPU -> VSP), 2: invalidar (VSP -> CPU) */
+    (void)vspb_llamar(b, VSP_KMD_CACHE, &c, sizeof(c), NULL, 0);
 }
 
 static int vspb_mapear(vsp_be *b, uint32_t tam, vspb_region *r)
@@ -106,17 +231,16 @@ static int vspb_mapear(vsp_be *b, uint32_t tam, vspb_region *r)
 #ifdef _WIN32
     {
         vspb_mapeo m;
-        DWORD got = 0;
         r->cpu = (uint8_t *)VirtualAlloc(NULL, tam, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);  /* con cache */
         if (!r->cpu)
             return -1;
-        m.va = (unsigned long long)(uintptr_t)r->cpu; m.largo = tam; m.iova = 0;
-        if (!DeviceIoControl(b->dev, VSPB_CTL(1), &m, sizeof(m), &m, sizeof(m), &got, NULL) || !m.iova) {
+        m.va = (uint64_t)(uintptr_t)r->cpu; m.largo = tam; m.iova = 0;
+        if (vspb_llamar(b, VSP_KMD_MAPEAR, &m, sizeof(m), &m, sizeof(m)) || !m.iova) {
             VirtualFree(r->cpu, 0, MEM_RELEASE);
             r->cpu = NULL;
             return -1;
         }
-        r->iova = (uint32_t)m.iova;
+        r->iova = m.iova;
         r->tam = tam;
         return 0;
     }
@@ -125,7 +249,7 @@ static int vspb_mapear(vsp_be *b, uint32_t tam, vspb_region *r)
 #endif
 }
 
-/* El driver no desmapea por partes: todo se libera al cerrar \\.\WinsocVsp. Por eso se cierra primero. */
+/* El driver no desmapea por partes: todo se libera al cerrar la sesion. Por eso se cierra primero. */
 static void vspb_soltar(vspb_region *r)
 {
     if (!r->cpu)
@@ -142,11 +266,16 @@ static void vspb_soltar(vspb_region *r)
 static void vspb_cerrar(vsp_be *b)
 {
     unsigned i;
+    if (b->abierto && !vspb_es_fake()) {
 #ifdef _WIN32
-    if (b->dev && b->dev != INVALID_HANDLE_VALUE)
-        CloseHandle(b->dev);                             /* desmapea todo y apaga el VSP */
-    b->dev = NULL;
+        if (g_vsp_via == 1)
+            (void)vspb_llamar(b, VSP_KMD_CLOSE, NULL, 0, NULL, 0);     /* desmapea todo y apaga el VSP */
+        else if (b->dev && b->dev != INVALID_HANDLE_VALUE)
+            CloseHandle(b->dev);
+        b->dev = NULL;
 #endif
+    }
+    b->abierto = 0;
     for (i = 0; i < VSPB_GRUPOS; i++)
         vspb_soltar(&b->grupo[i]);
     vspb_soltar(&b->strm);
@@ -159,12 +288,17 @@ static void vspb_destruir(vsp_be *b)
         return;
     vspb_cerrar(b);
     free(b);
+#ifdef _WIN32
+    InterlockedExchange(&g_vsp_en_uso, 0);
+#else
+    g_vsp_en_uso = 0;
+#endif
 }
 
 static int vspb_abrir(vsp_be *b, char *err, size_t errlen)
 {
 #ifdef _WIN32
-    if (!vspb_es_fake()) {
+    if (!vspb_es_fake() && g_vsp_via == 2) {
         /* exclusivo: el driver tiene un solo juego de mapeos */
         b->dev = CreateFileW(L"\\\\.\\WinsocVsp", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (b->dev == INVALID_HANDLE_VALUE) {
@@ -174,8 +308,9 @@ static int vspb_abrir(vsp_be *b, char *err, size_t errlen)
         }
     }
 #endif
+    b->abierto = 1;                         /* por maliwddm, la sesion se abre con la primera llamada */
     if (vspb_mapear(b, VSPB_STREAM, &b->strm)) {
-        set_err(err, errlen, "VSP bitstream buffer not mapped", 0, 0);
+        set_err(err, errlen, "VSP bitstream buffer not mapped (busy: another decoder has the VSP?)", 0, 0);
         vspb_cerrar(b);
         return -1;
     }
@@ -189,12 +324,26 @@ static vsp_be *vspb_crear(unsigned w, unsigned h, char *err, size_t errlen)
         set_err(err, errlen, "the VSP decodes up to 1920 wide (asked %ux%u)", w, h);
         return NULL;
     }
-    b = (vsp_be *)calloc(1, sizeof(*b));
-    if (!b)
+#ifdef _WIN32
+    if (InterlockedCompareExchange(&g_vsp_en_uso, 1, 0) != 0) {
+#else
+    if (g_vsp_en_uso) {
+#endif
+        set_err(err, errlen, "this process already has a VSP decoder", 0, 0);
         return NULL;
+    }
+#ifndef _WIN32
+    g_vsp_en_uso = 1;
+#endif
+    b = (vsp_be *)calloc(1, sizeof(*b));
+    if (!b) {
+        g_vsp_en_uso = 0;
+        return NULL;
+    }
     vsp_dxva_init(&b->x);
     if (vspb_abrir(b, err, errlen)) {
         free(b);
+        g_vsp_en_uso = 0;
         return NULL;
     }
     return b;
@@ -251,34 +400,27 @@ static int vspb_superficie(vsp_be *b, unsigned idx, char *err, size_t errlen)
 
 static int vspb_ejecutar(vsp_be *b, char *err, size_t errlen)
 {
-    uint32_t k;
+    uint32_t k, raw;
+    unsigned r;
     if (vspb_es_fake())
         return 0;
-#ifdef _WIN32
-    {
-        DWORD got = 0;
-        uint32_t raw;
-        b->trab.n = b->esc.n;
-        b->trab.banderas = 0;
-        for (k = 0; k < b->esc.n; k++) {
-            b->trab.off[k] = b->esc.off[k];
-            b->trab.val[k] = b->esc.val[k];
-        }
-        if (!DeviceIoControl(b->dev, VSPB_CTL(3), &b->trab, sizeof(b->trab), &b->trab, sizeof(b->trab), &got, NULL)) {
-            set_err(err, errlen, "IOCTL_VSP_EJECUTAR failed (%u)", (unsigned)GetLastError(), 0);
-            return -1;
-        }
-        raw = *(uint32_t *)&b->trab;                     /* INT_RAW del VSP */
-        if ((raw & 0x80000034u) != 4u) {
-            set_err(err, errlen, "VSP INT_RAW 0x%08x", raw, 0);
-            return -1;
-        }
-        return 0;
+    b->trab.n = b->esc.n;
+    b->trab.banderas = 0;
+    for (k = 0; k < b->esc.n; k++) {
+        b->trab.off[k] = b->esc.off[k];
+        b->trab.val[k] = b->esc.val[k];
     }
-#else
-    (void)b; (void)k; (void)err; (void)errlen;
-    return -1;
-#endif
+    r = vspb_llamar(b, VSP_KMD_EJECUTAR, &b->trab, sizeof(b->trab), &b->trab, sizeof(b->trab));
+    if (r) {
+        set_err(err, errlen, "IOCTL_VSP_EJECUTAR failed (0x%x, path %u)", r, (unsigned)g_vsp_via);
+        return -1;
+    }
+    raw = b->trab.n;                                     /* INT_RAW del VSP (primera palabra de la salida) */
+    if ((raw & 0x80000034u) != 4u) {
+        set_err(err, errlen, "VSP INT_RAW 0x%08x", raw, 0);
+        return -1;
+    }
+    return 0;
 }
 
 /* Un cuadro H.264 completo (todos sus slices en bitstream, con start codes). */

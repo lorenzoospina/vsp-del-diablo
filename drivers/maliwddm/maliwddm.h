@@ -323,6 +323,8 @@ typedef struct _MW_DEVICE {
     /* The video decoder's session for this device (vdecproxy.c), opened at
      * its first MW_ESCAPE_VDEC_CALL; under the adapter's VdecSessGate. */
     struct _MW_VDEC_SESSION *Vdec;
+    /* T618: la sesion de WinsocVsp.sys de este dispositivo (vspproxy.c), bajo VspGate del adaptador. */
+    struct _MW_VSP_SESSION *Vsp;
 } MW_DEVICE;
 
 typedef struct _MW_CONTEXT {
@@ -793,6 +795,13 @@ struct _MW_ADAPTER {
     volatile LONG VdecKmdSessions;
     ULONG VdecKmdSessionsMade, VdecKmdCalls, VdecKmdRuns, VdecKmdRefused;
     ULONG VdecKmdLastStatus, VdecKmdLastPid;
+
+    /* T618: las llamadas del VSP a traves de maliwddm (vspproxy.c, video/vsp_kmd.h). WinsocVsp es exclusivo:
+     * una sola sesion a la vez, de un dispositivo, bajo VspGate (evento usado como candado). */
+    BOOLEAN VspKmdOn;
+    KEVENT VspGate;
+    struct _MW_VSP_SESSION *VspSesion;
+    ULONG VspSesionesHechas, VspLlamadas, VspTrabajos, VspRechazos, VspUltimoStatus, VspUltimoPid;
 };
 
 /* The picture's size in the framebuffer: the firmware's, unless the window
@@ -944,6 +953,11 @@ void MwVdecKmdStart(MW_ADAPTER *A);
 void MwVdecKmdStop(MW_ADAPTER *A);
 void MwVdecKmdDeviceGone(MW_DEVICE *Dev);
 NTSTATUS MwEscapeVdecCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc);
+void MwVspKmdInit(MW_ADAPTER *A);
+void MwVspKmdStart(MW_ADAPTER *A);
+void MwVspKmdStop(MW_ADAPTER *A);
+void MwVspKmdDeviceGone(MW_DEVICE *Dev);
+NTSTATUS MwEscapeVspCall(MW_ADAPTER *A, const DXGKARG_ESCAPE *Esc);
 void MwScanStart(MW_ADAPTER *A);
 void MwScanStop(MW_ADAPTER *A);
 void MwScanToFb(MW_ADAPTER *A);

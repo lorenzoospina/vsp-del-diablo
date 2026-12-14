@@ -13,7 +13,7 @@ LIB = $(L)/vdpu383_h264.c $(L)/vdpu383_cabac.c $(L)/vdpu383_hevc.c $(L)/vdpu383_
       $(L)/vdpu383_vp9.c $(L)/vdpu383_vp9_probs.c $(L)/vdpu383_av1.c $(L)/vdpu383_av1_cdf.c
 PARSE = $(P)/h264parse.c $(P)/hevcparse.c $(P)/vp9parse.c $(P)/av1parse.c $(P)/md5.c
 
-vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec_vsp.c $(wildcard ../../vsp/lib/*.c ../../vsp/lib/*.h) $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
+vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec_vsp.c $(V)/vsp_kmd.h $(wildcard ../../vsp/lib/*.c ../../vsp/lib/*.h) $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
 	$(CC) $(CFLAGS) -o $@ test.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
 
 # reglog.md5: one line per run, "stream frames md5 [options]".

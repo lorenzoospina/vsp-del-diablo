@@ -99,6 +99,7 @@ static void VdecNote(MW_ADAPTER *A, ULONG Why, NTSTATUS St, ULONG Pid, ULONG Exp
 void MwVdecInit(MW_ADAPTER *A)
 {
     MwVdecKmdInit(A);
+    MwVspKmdInit(A);
     ExInitializeFastMutex(&A->VdecLock);
     KeInitializeEvent(&A->VdecRevoke, SynchronizationEvent, TRUE);
     InitializeListHead(&A->VdecExports);
@@ -132,6 +133,7 @@ void MwVdecStart(MW_ADAPTER *A)
 
     /* the decoder's calls through maliwddm (vdecproxy.c) */
     MwVdecKmdStart(A);
+    MwVspKmdStart(A);
     if (A->VdecOn)
         return;
     if (MwSetting(A, L"UmdVideo", 2) == 0 || MwSetting(A, L"UmdVideoZeroCopy", 1) == 0) {
@@ -222,6 +224,7 @@ void MwVdecStop(MW_ADAPTER *A)
     /* first the sessions: vdpu383.sys releases their imports through the
      * callback, which must still be registered */
     MwVdecKmdStop(A);
+    MwVspKmdStop(A);
     if (!A->VdecOn)
         return;
     MwLog(A, L"VdecExportsMade", A->VdecExportsMade);
