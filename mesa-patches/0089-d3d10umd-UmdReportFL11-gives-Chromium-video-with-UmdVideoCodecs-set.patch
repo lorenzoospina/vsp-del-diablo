@@ -1,0 +1,34 @@
+diff --git a/src/gallium/frontends/d3d10umd/Adapter.cpp b/src/gallium/frontends/d3d10umd/Adapter.cpp
+index 5ee60c6..313c788 100644
+--- a/src/gallium/frontends/d3d10umd/Adapter.cpp
++++ b/src/gallium/frontends/d3d10umd/Adapter.cpp
+@@ -132,8 +132,9 @@ QueryUmdDdi(const D3D10DDIARG_OPENADAPTER *pOpenData, unsigned *pMsaa = NULL,
+       if (pFl11 && SUCCEEDED(hr) && info.Magic == MALI_UMD_INFO_MAGIC &&
+           info.Size >= offsetof(MaliUmdInfo, ReportFl11) + sizeof(UINT))
+          *pFl11 = EffectiveFl11(info.ReportFl11);
+-      if (pVideo && pFl11 && *pFl11 && *pVideo == 0 && (info.Video == 1 || info.Video == 2))
+-         *pVideo = info.Video;
++      /* the level is the low byte: UmdVideoCodecs and the other switches ride above it (0x102 is level 2) */
++      if (pVideo && pFl11 && *pFl11 && *pVideo == 0 && ((info.Video & 0xFF) == 1 || (info.Video & 0xFF) == 2))
++         *pVideo = info.Video & 0xFF;
+       if (pVideo)
+          DebugPrintf("OpenAdapter: UmdVideo %u, here %u\n", info.Video, *pVideo);
+       if (pFl11)
+@@ -183,7 +184,7 @@ static bool
+ IsMsaaProcess(void)
+ {
+    static const char *const names[] = {
+-      "msedge.exe", "chrome.exe", "msedgewebview2.exe", "d3dprobe.exe",
++      "msedge.exe", "chrome.exe", "msedgewebview2.exe", "steamwebhelper.exe", "d3dprobe.exe",
+    };
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
+@@ -223,7 +224,7 @@ static bool
+ IsChromiumGpuProcess(void)
+ {
+    static const char *const names[] = {
+-      "msedge.exe", "chrome.exe", "msedgewebview2.exe",
++      "msedge.exe", "chrome.exe", "msedgewebview2.exe", "steamwebhelper.exe",
+    };
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(NULL, path, sizeof path);
