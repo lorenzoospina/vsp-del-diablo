@@ -1,0 +1,343 @@
+wddm-mali-g52: installing the driver package (ARM64)
+====================================================
+
+What is in this folder
+
+  driver\maliwddm.inf        the INF
+  driver\maliwddm.sys        the kernel driver (WDDM 2.0 by default, 1.3 on
+                             request; see "WDDM version" below)
+  driver\maliumd_arm64.dll   the user-mode driver (Mesa d3d10umd with
+                             Panfrost) for ARM64 processes; to System32
+  driver\maliumd_x64.dll     the same for x64 processes; to System32
+  driver\maliumd_x86.dll     the same for x86 processes; to SysWOW64
+  driver\maliumd_fwd.dll     an ARM64X forwarder, copied to
+                             C:\Windows\System32\maliumd.dll: it hands an
+                             ARM64 process maliumd_arm64.dll and an x64
+                             process maliumd_x64.dll
+  driver\maligl_*.dll        the OpenGL driver (Mesa's WGL frontend on
+                             Panfrost, OpenGL 3.1): a forwarder to System32
+                             as maligl.dll, its ARM64 and x64 builds beside
+                             it, the x86 build to SysWOW64
+  driver\maliwddm.cat        the catalog of the files above
+  driver\malivop.inf, .cat   a name and the null driver for the display
+                             controller, ACPI\RKCP7403, which maliwddm
+                             drives; optional:
+                             pnputil /add-driver driver\malivop.inf /install
+  wddm-mali-g52-test.cer     the test certificate that signed the catalog
+                             and each binary
+  symbols\                   the UMD's .pdb, for llvm-symbolizer
+
+Where it has run
+
+  The LCKFB TaishanPi 3M and the Radxa ROCK 4D (1920x1080 at 60 Hz on
+  HDMI), and earlier the ArmSoM CM5-IO, under Windows 11 23H2, with
+  edk2-rk3576 firmware (which powers the GPU and describes it in ACPI as
+  ACPI\RKCP7402). Without that firmware there is no device for the INF to
+  bind.
+
+Requirements
+
+  - Windows 11 23H2 or older on ARM64. 24H2 does not run on the RK3576.
+  - Test signing on. Secure Boot has to be off for this.
+  - No Visual C++ Redistributable: every UMD has the C runtime linked
+    in. (Packages built before 2026-11-26 needed the ARM64 one; without
+    it a fresh Windows showed an HDMI signal but a black screen, dwm.exe
+    restarting with 0x8898008d. Install a newer package.)
+
+Install, from an administrator command prompt in this folder
+
+  1. Test signing (once; reboot after it):
+
+       bcdedit /set testsigning on
+
+  2. Trust the certificate. Each CI run makes a new one, so do this again
+     for every package from a different run:
+
+       certutil -addstore -f Root wddm-mali-g52-test.cer
+       certutil -addstore -f TrustedPublisher wddm-mali-g52-test.cer
+
+     With test signing on, Windows loads the driver without this step. With
+     it, Windows installs the package without asking about the publisher,
+     and dxdiag and the file properties call the files signed.
+
+  3. Install:
+
+       pnputil /add-driver driver\maliwddm.inf /install
+
+     Over an older maliwddm this is an update. If dwm.exe has the old
+     maliumd.dll loaded, setup renames it and puts the new one in place;
+     the old copy is deleted at the next restart. Reboot afterwards in
+     either case.
+
+Check
+
+  - Device Manager, Display adapters: "Rockchip RK3576 Mali-G52 (WDDM)",
+    "This device is working properly". On the Driver tab, Driver Details
+    lists maliwddm.sys and C:\Windows\System32\maliumd.dll, and Digital
+    Signer reads "wddm-mali-g52 test signing".
+  - From a prompt:
+
+       pnputil /enum-devices /class Display /drivers
+
+  - Which maliumd.dll a process has loaded, from PowerShell:
+
+       (Get-Process dwm).Modules | Where-Object ModuleName -eq maliumd.dll | Select-Object FileName
+
+WDDM version: 2.0 by default, 1.3 on request
+
+  Since 2026-11-24 the driver reports WDDM 2.0 (dxdiag: Driver Model
+  WDDM 2.0). Every 2.0 boot arms a fallback first: if the boot does not
+  reach a confirmed desktop (300 renders, 120 s up, no driver call stuck),
+  the next boot runs WDDM 1.3 by itself, and stays at 1.3 until a
+  different driver package is installed. A hang or a black screen at 2.0
+  therefore costs one boot: power off, boot again.
+
+  To go back to WDDM 1.3 for good, as every package before this one,
+  from an administrator prompt, then reboot:
+
+       reg add HKLM\SYSTEM\CurrentControlSet\Services\maliwddm\Parameters /v WddmProbe /t REG_DWORD /d 0x1300 /f
+
+  (tools\windows\wddm-probe.cmd off does the same.) Back to the default:
+  delete the value, or wddm-probe default, which also clears a fallback
+  (WddmProbeFellBack, WddmProbeFellBackBuild). Which version ran: Device
+  Parameters\maliwddm\WddmVersion (0x2000 or 0x1300), or dxdiag. The 2.0
+  boots keep a small journal under Services\maliwddm\Probe (eight boots
+  of at most 400 entries each; it stops once the boot is confirmed).
+
+Display orientation
+
+  Settings > System > Display > Display orientation offers Landscape,
+  Portrait and both flipped forms; a monitor comes up as it did before,
+  unrotated. On the TaishanPi 3M's 800x1280 panel, unrotated is portrait
+  and landscape is 1280x800. DWM draws the turned desktop itself and the
+  display controller shows it as before, so turning costs nothing in the
+  usual case; the driver turns a picture on the CPU only when Windows hands
+  it one that is not turned. Windows keeps a choice it cannot confirm for
+  15 seconds and then goes back to the previous one. To go back by hand,
+  use Settings, or with no usable picture delete the saved layouts from
+  an administrator prompt and reboot:
+
+       reg delete HKLM\SYSTEM\CurrentControlSet\Control\GraphicsDrivers\Configuration /f
+
+  If a 180 degree turn shows the picture unturned, the driver can turn it
+  itself (a DWORD in the device's Device Parameters key, then reboot):
+
+       reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters" /v RotateFlips /t REG_DWORD /d 1 /f
+
+  m5test perf writes T_Rotation (degrees), T_RotFlipCopies and
+  T_RotPresents (frames the driver turned) to Device Parameters\maliwddm.
+
+Resolution and refresh rate on HDMI
+
+  On an HDMI boot the driver sets the monitor's modes itself (HdmiHpd 3,
+  the default there when no HdmiHpd value is set): Settings > System >
+  Display > Display resolution lists the monitor's own modes, and Advanced
+  display > Choose a refresh rate its refresh rates, up to 340 MHz of pixel
+  clock (2560x1440 at 60 and 75 Hz on an AOC Q27B3S2; 100 Hz there needs
+  HDMI 2.0 scrambling, which the driver does not do yet). Windows keeps a
+  choice it cannot confirm for 15 seconds and then goes back. A mode set
+  that fails puts the previous mode back. When the firmware shows the DSI
+  panel the default stays 0, as before.
+
+  To go back to the firmware's mode only (smaller resolutions are then
+  scaled by the display controller, ScaledModes), from an administrator
+  prompt, then reboot:
+
+       reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters" /v HdmiHpd /t REG_DWORD /d 0 /f
+
+  Delete the value to return to the default. With no usable picture, the
+  same over SSH, or from the rescue Windows with the main Windows' SYSTEM
+  hive loaded. Device Parameters\maliwddm records Hpd_Level and
+  Hpd_LevelFrom (0 the value, 1 the HDMI default, 2 the panel's).
+
+Screen brightness (TaishanPi 3M with its MIPI DSI screen)
+
+  With edk2-rk3576 firmware that describes the screen's backlight (GPU0
+  gets a second memory resource, the backlight PWM, when the DSI screen is
+  the screen the firmware shows), the driver reports the screen as an
+  internal panel and Windows offers brightness: Settings > System > Display
+  > Brightness, the quick settings slider and the brightness keys. 10% is
+  the lowest level; there is no 0%. Each start begins at the firmware's
+  "Screen Brightness" setting and Windows then sets the level it saved.
+  Turning the display off (power settings) turns the backlight off too.
+  With HDMI as the screen, or with older firmware, the output is HDMI and
+  there is no brightness control, as before.
+
+  Device Parameters\maliwddm records Backlight (1 found, 0 none),
+  BacklightFirmwareLevel and BacklightInterface (1 or 2: Windows asked for
+  it); m5test perf adds T_BacklightLevel, T_BacklightDuty and the counts.
+
+Scan-out: flips without a CPU copy
+
+  The display controller (VOP2) reads the desktop straight from the
+  primary DWM drew into, through its own IOMMU; a flip is two register
+  writes. Without it every flip is a CPU copy of the whole frame into the
+  firmware framebuffer (about 25 ms a frame on the TaishanPi 3M's panel).
+  It is on from the start, also with the desktop turned to landscape: DWM
+  draws the turned desktop into a primary of the panel's own size, which
+  the VOP2 shows as it is.
+
+  Off, from an administrator prompt, then reboot (flips are copied, as in
+  every package before this one):
+
+       reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters" /v ScanOut /t REG_DWORD /d 0 /f
+
+  On again: the same with /d 1, or delete the value. Without a reboot,
+  m5test scan 0 (off) and m5test scan 1 (on) change it until the next
+  start; m5test scan 4 and m5test scan 5 also write the setting. An IOMMU
+  fault while a primary is shown turns it off by itself (T_ScanAutoOff).
+
+  With no usable picture, the same reg add over SSH, or from the rescue
+  Windows with the main Windows' SYSTEM hive loaded, followed by a reboot.
+
+Measuring presents
+
+  m5test perf 10 prints, for a 10 s interval: flips a second, how many
+  were scanned out and how many copied, why a flip was left to the copy,
+  the time from a flip to the vsync that showed it, and the CPU time the
+  copies took. Every stats escape (m5test perf, m5test with no argument)
+  also writes T_* values to Device Parameters\maliwddm:
+
+       reg query "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters\maliwddm" /f T_ /c
+
+  T_PresentPath        the last flip shown: 1 scanned out, 2 copied,
+                       3 copied and turned
+  T_ScanState          1 on, 2 translating, 4 a primary shown, 8 set up,
+                       16 the ScanOut setting on; 31 is all of them
+  T_FlipsScanned       flips scanned out (T_CopiesAvoided, the same)
+  T_FlipCopies         flips copied; T_RotFlipCopies of them turned
+  T_CopyWhy*           flips left to the copy, by reason: ScanOff,
+                       NotMapped (the primary has no VOP2 address; see
+                       T_ScanMismatch, T_ScanLastRefused*, T_Fb*),
+                       Rotated, Invisible
+  T_FlipIntervalUsAvg  time between flips; 1000000 / it is flips a second
+  T_FlipShowUsAvg      flip to the vsync that reported it shown
+  T_FlipCopyUsAvg      one copy, when there are copies
+  T_FlipCopyMsTotal    CPU time in copies since the start
+  T_ScanFaults, T_ScanFaultAddr, T_ScanAutoOff   IOMMU faults
+
+What the user-mode driver does on the CPU
+
+  Each process's maliumd.dll counts its copies, uploads, maps, presents
+  and waits, and hands the counts to maliwddm about once a second.
+  m5test perf prints them for its interval, in all and by process
+  (the "UMD" lines), next to "KMD blt presents" (a window's frame copied
+  on the CPU into DWM's surface). The kinds:
+
+    copy on the GPU / on the CPU   CopyResource, CopySubresourceRegion
+    upload                         UpdateSubresource
+    map for reading / writing      Map; the time includes any wait
+    present, read back             a window's frame read back on the CPU
+    present, no copy               a frame the runtime already has
+    wait for GPU idle              the UMD waiting for everything queued
+    Blt, resolve                   calls the UMD does not carry out
+
+  Two switches, DWORDs in Device Parameters, on unless 0; a running
+  process picks a change up within a second or two, no reboot:
+
+    UmdCopyOnGpu         copies between textures as GPU jobs (0: on the
+                         CPU, as the file C:\mali\copy-cpu also does)
+    UmdReadbackOneCopy   a read-back present copies the frame once,
+                         straight into the surface DXGI presents from
+                         (0: through a second buffer, as before)
+
+       reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters" /v UmdCopyOnGpu /t REG_DWORD /d 0 /f
+
+Profiling (m5test prof, m5test ring; docs/PERF.md)
+
+  m5test prof 10 prints, for a 10 s interval: the CPU time in the
+  driver's own DDIs (Render, Present, SubmitCommand, BuildPagingBuffer,
+  Patch, the allocation DDIs, Escape, SetVidPnSourceAddress, the
+  interrupt and the DPC), the allocation-list entries a render carried,
+  the GPU's busy time by job slot with histograms of chain run times,
+  submission-to-completion latency, the driver's own gaps between chains,
+  who collected each chain (interrupt or poll timer), the GPU clock as the
+  CRU has it, and, with PerfTemp 1, the TSADC temperatures. m5test ring
+  lists the last 128 chains with their timestamps (m5test ring csv for a
+  spreadsheet). Neither submits anything. The UMD lines of m5test perf
+  now include "submit (pfnRenderCb)": renders a second, BOs listed in each
+  and the CPU time in the runtime's render call, by process.
+
+  Settings, DWORDs in Device Parameters, each off (today's behaviour)
+  unless set, except UmdMergeSubmit and PerfData, which are on unless 0,
+  and GpuClkHigh, whose default depends on the firmware's GPU rail:
+
+    UmdCopyBatch 1     a GPU copy (CopySubresourceRegion, CopyResource)
+                       becomes a draw in the batches the UMD already has
+                       open, instead of submitting every open batch, then
+                       the copy as a job of its own. DWM makes hundreds a
+                       second while a window is dragged, each about two
+                       renders of CPU. Off unless 1; running processes
+                       pick a change up within a second or two. Check
+                       first with copytest.exe (docs/PERF.md, "DWM's
+                       copies").
+
+    PerfTemp 1         m5test prof reads TSADC_DATA0..5. Only on firmware
+                       that starts the TSADC (edk2-rk3576 with the
+                       thermal-safety work; Windows then shows thermal
+                       zones). Read at every m5test prof, no reboot.
+    (The "RK3576 GPU" performance counters, Temperature (C), Clock (MHz),
+    % busy, Throttled and Throttled reason, are always provided; run maliwddm-counters.cmd
+    install once after each package install so that PDH has their names.
+    docs/PERFDATA.md section 6.)
+    PerfData 0         at WDDM 2.x, stop answering dxgkrnl's performance
+                       queries (QAI 24 to 27): no GPU temperature in Task
+                       Manager, no clock in m5test temp. On (1) by default;
+                       at 1.3 they are never answered. Read at the
+                       adapter's start: reboot. docs/PERFDATA.md.
+    GpuClkHigh 0       no GPU clock above 600 MHz. Not set, the default:
+                       on (mainline's operating points) only when the
+                       firmware reports vdd_gpu_s0 at 775 mV or more
+                       (edk2-rk3576 raises it on the TaishanPi 3M), and
+                       then the GPU starts at 702 MHz unless a GpuClk is
+                       stored (else 594 MHz, never the firmware's
+                       198); dropped to 594 MHz at 85 C, back after 90 s
+                       below 75 C, locked at 594 MHz after two faults in
+                       10 minutes. 1 or 2 as in docs/PERF.md. Read at the
+                       adapter's start: reboot.
+    GpuClkRestoreHoldSec n  with GpuClkHigh: the seconds the GPU must stay
+                       below 75 C before the clock asked for comes back
+                       after a thermal hold (default 90, at most 3600).
+                       Read at the adapter's start: reboot.
+    PollMs n           the job-status poll timer's period, 1 to 50 ms
+                       (default 1). Raise it only when m5test prof shows
+                       the interrupt collecting the chains. Read at the
+                       adapter's start: reboot.
+    UmdMergeSubmit 0   turns off the default: the UMD sends a batch's
+                       vertex/tiler and fragment chains as one render
+                       instead of two (half the renders, events and
+                       allocation lists). On by default since 2026-11-23,
+                       after three board runs each way. Running processes
+                       pick a change up within a second or two; deleting
+                       the value, or any value but 0, turns it back on.
+
+       reg add "HKLM\SYSTEM\CurrentControlSet\Enum\ACPI\RKCP7402\0\Device Parameters" /v UmdMergeSubmit /t REG_DWORD /d 0 /f
+
+Replacing only the UMD while testing
+
+  Rename the loaded file and copy the new one next to it; then end
+  LogonUI.exe and dwm.exe, and Windows starts both again:
+
+       ren C:\Windows\System32\maliumd.dll maliumd.dll.old1
+       copy libgallium_d3d10.dll C:\Windows\System32\maliumd.dll
+
+  If ren is refused (Access is denied), take the file first:
+
+       takeown /f C:\Windows\System32\maliumd.dll
+       icacls C:\Windows\System32\maliumd.dll /grant Administrators:F
+
+  Installing or reinstalling the package puts its own maliumd.dll back over
+  a hand-copied one.
+
+Remove
+
+  Find the package's oemNN.inf, then delete it:
+
+       pnputil /enum-drivers
+       pnputil /delete-driver oemNN.inf /uninstall
+
+  Windows does not delete C:\Windows\System32\maliumd.dll on uninstall;
+  delete or rename it by hand if wanted. To take the certificate out again:
+
+       certutil -delstore Root "wddm-mali-g52 test signing"
+       certutil -delstore TrustedPublisher "wddm-mali-g52 test signing"
