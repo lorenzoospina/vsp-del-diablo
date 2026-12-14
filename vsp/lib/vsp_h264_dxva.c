@@ -25,8 +25,8 @@ int vsp_dxva_h264_soporta(const V383_DXVA_PicParams_H264 *pp)
 }
 
 /* lector minimo (con bytes de prevencion) para sacar pps_id de la cabecera del slice */
-typedef struct { const uint8_t *p; uint32_t n, pos, ceros; int err; } Lect;
-static uint32_t bit(Lect *l)
+typedef struct { const uint8_t *p; uint32_t n, pos, ceros; int err; } DxLect;
+static uint32_t dx_bit(DxLect *l)
 {
     uint32_t byte = l->pos >> 3;
     if (byte >= l->n) { l->err = 1; return 0; }
@@ -38,11 +38,11 @@ static uint32_t bit(Lect *l)
         }
         return v; }
 }
-static uint32_t ue(Lect *l)
+static uint32_t dx_ue(DxLect *l)
 {
     uint32_t z = 0, v = 0, i;
-    while (!bit(l)) { if (++z > 31 || l->err) { l->err = 1; return 0; } }
-    for (i = 0; i < z; i++) v = (v << 1) | bit(l);
+    while (!dx_bit(l)) { if (++z > 31 || l->err) { l->err = 1; return 0; } }
+    for (i = 0; i < z; i++) v = (v << 1) | dx_bit(l);
     return ((1u << z) - 1u) + v;
 }
 
@@ -127,7 +127,7 @@ int vsp_dxva_h264_slice(VspDxva *x, const V383_DXVA_PicParams_H264 *pp, const V3
                         const VspSlotDir surf[VSP_DXVA_MAX_SURF], const uint8_t *nal, uint32_t len,
                         uint32_t stream_iova, uint32_t nslice, VspEscrituras *out)
 {
-    VspSlice *s = &x->sl; Lect lc; uint32_t pps_id, maxfn, i, l, nd = 0, n0 = 0, n1 = 0, cur;
+    VspSlice *s = &x->sl; DxLect lc; uint32_t pps_id, maxfn, i, l, nd = 0, n0 = 0, n1 = 0, cur;
     Ref dpb[16], L0[34], L1[34]; int32_t cpoc; int r;
 
     if (!len) return VSP_ERR_DATOS;
@@ -137,7 +137,7 @@ int vsp_dxva_h264_slice(VspDxva *x, const V383_DXVA_PicParams_H264 *pp, const V3
     if (cur >= VSP_DXVA_MAX_SURF) return VSP_ERR_NO_SOPORTA;
 
     lc.p = nal + 1; lc.n = len - 1; lc.pos = 0; lc.ceros = 0; lc.err = 0;
-    ue(&lc); ue(&lc); pps_id = ue(&lc);               /* first_mb, slice_type, pps_id */
+    dx_ue(&lc); dx_ue(&lc); pps_id = dx_ue(&lc);               /* first_mb, slice_type, pps_id */
     if (lc.err || pps_id > 255) return VSP_ERR_DATOS;
     armar_ps(x, pp, qm, pps_id);
     r = vsp_h264_parse_nal(&x->ps, nal, len, s);

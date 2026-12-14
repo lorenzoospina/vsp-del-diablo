@@ -12,7 +12,7 @@
 #include "vsp_h264.h"
 #include "vsp_h264_parse.h"
 #include "vsp_h264_dec.h"          /* VspSlotDir */
-#include "v383_dxva.h"             /* V383_DXVA_PicParams_H264 / V383_DXVA_Qmatrix_H264 */
+#include "../../video/vdpu383/lib/v383_dxva.h"   /* V383_DXVA_PicParams_H264 / V383_DXVA_Qmatrix_H264 */
 
 #define VSP_DXVA_MAX_SURF 32       /* indices de superficie DXVA aceptados (0..31) */
 #define VSP_DXVA_MAX_ANCHO 1920    /* el VSP falla en H.264 por encima de 1920 de ancho */

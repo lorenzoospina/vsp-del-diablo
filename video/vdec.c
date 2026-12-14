@@ -71,7 +71,10 @@ typedef struct vdec_import {
     void *refresh_ctx;
 } vdec_import;
 
+struct vsp_be;
+
 struct vdec {
+    struct vsp_be *vsp;                 /* backend VSP (Unisoc T618, vdec_vsp.c); NULL con la VDPU383 */
     vdec_codec codec;
     vdec_options opt;
     unsigned max_w, max_h;
@@ -164,6 +167,9 @@ static int env_fake(void)
  *
  * D3D10UMD_VDEC_PATH=kmd allows only the first.
  */
+/* the Unisoc T618's VSP (\\.\WinsocVsp): H.264 only, a backend of its own */
+#include "vdec_vsp.c"
+
 void vdec_set_escape(vdec_escape_fn fn, void *ctx)
 {
     g_escape = fn;
@@ -428,13 +434,22 @@ int vdec_available(void)
                 g_state = 1;
                 read_info();
             }
+        } else if (vspb_es_fake()) {
+            g_path = VDEC_PATH_VSP;
+            g_state = 1;
         } else if (g_fake) {
             g_path = VDEC_PATH_MEM;
             g_state = 1;
             g_can_import = 1;
         } else {
 #ifdef _WIN32
-            if (want_kmd && kmt_open()) {
+            /* the Unisoc T618 first: it has no VDPU383, but maliwddm's KMD path
+             * answers its probe there too (UmdVideoKmd), so asking it first
+             * would hide the VSP */
+            if (vspb_existe()) {
+                g_path = VDEC_PATH_VSP;
+                g_state = 1;
+            } else if (want_kmd && kmt_open()) {
                 g_path = VDEC_PATH_KMD;
                 g_state = 1;
                 read_info();
@@ -451,6 +466,7 @@ int vdec_available(void)
 #else
             (void)want_kmd;
             (void)want_direct;
+            (void)vspb_existe;
 #endif
         }
         g_stats.path = (unsigned)g_path;
@@ -1026,6 +1042,24 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         set_err(err, errlen, "no VDPU383 device (\\\\.\\VDPU383 did not open)", 0, 0);
         return NULL;
     }
+    if (g_path == VDEC_PATH_VSP) {
+        if (codec != VDEC_CODEC_H264) {
+            set_err(err, errlen, "the VSP backend decodes H.264 only (codec %u)", (unsigned)codec, 0);
+            return NULL;
+        }
+        d = (vdec *)calloc(1, sizeof(*d));
+        if (!d)
+            return NULL;
+        d->codec = codec;
+        if (opt)
+            d->opt = *opt;
+        d->vsp = vspb_crear(width ? width : 16, height ? height : 16, err, errlen);
+        if (!d->vsp) {
+            free(d);
+            return NULL;
+        }
+        return d;
+    }
     d = (vdec *)calloc(1, sizeof(*d));
     if (!d)
         return NULL;
@@ -1108,6 +1142,11 @@ void vdec_destroy(vdec *d)
 {
     if (!d)
         return;
+    if (d->vsp) {
+        vspb_destruir(d->vsp);
+        free(d);
+        return;
+    }
     free_surfaces(d);
     buf_free(&d->aux);
     buf_free(&d->strm);
@@ -1248,6 +1287,14 @@ int vdec_h264_decode(vdec *d, const V383_DXVA_PicParams_H264 *pp,
     if (!pp || !bitstream || !bitstream_len) {
         set_err(err, errlen, "nothing to decode", 0, 0);
         goto fail;
+    }
+    if (d->vsp) {
+        if (vspb_h264(d->vsp, pp, qm, bitstream, bitstream_len, out, err, errlen))
+            goto fail;
+        d->pictures++;
+        g_stats.pictures++;
+        d->have_tgt = 0;
+        return 0;
     }
     if (pp->bit_depth_luma_minus8 || pp->bit_depth_chroma_minus8 ||
         V383_PP_GET(pp, V383_PP_CHROMA_FORMAT_IDC, 2) != 1) {

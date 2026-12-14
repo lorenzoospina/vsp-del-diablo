@@ -161,7 +161,8 @@ static int decoded(unsigned slot, unsigned status, int rc, const vdec_picture *o
         return -1;
     }
     CHECK(slot < MAX_SLOTS);
-    CHECK(out->stride >= out->width && out->stride % 64 == 0);
+    /* the VSP (D3D10UMD_VSP_FAKE) writes rows of the macroblock width exactly */
+    CHECK(out->stride >= out->width && (out->stride % 64 == 0 || getenv("D3D10UMD_VSP_FAKE")));
     CHECK(out->luma_rows >= out->height);
     status_of[slot] = status;
     last_pic[slot] = *out;
@@ -579,7 +580,7 @@ int main(int argc, char **argv)
     vdec_get_stats(&st);
     CHECK(st.fake == 1);
     CHECK(st.pictures == pictures && st.errors == 0);
-    CHECK(st.path == (kmd ? VDEC_PATH_KMD : VDEC_PATH_MEM));
+    CHECK(st.path == (getenv("D3D10UMD_VSP_FAKE") ? VDEC_PATH_VSP : kmd ? VDEC_PATH_KMD : VDEC_PATH_MEM));
     if (kmd) {
         fk_counters k;
         fk_get(&k);

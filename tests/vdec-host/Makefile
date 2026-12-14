@@ -13,11 +13,13 @@ LIB = $(L)/vdpu383_h264.c $(L)/vdpu383_cabac.c $(L)/vdpu383_hevc.c $(L)/vdpu383_
       $(L)/vdpu383_vp9.c $(L)/vdpu383_vp9_probs.c $(L)/vdpu383_av1.c $(L)/vdpu383_av1_cdf.c
 PARSE = $(P)/h264parse.c $(P)/hevcparse.c $(P)/vp9parse.c $(P)/av1parse.c $(P)/md5.c
 
-vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
+vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec_vsp.c $(wildcard ../../vsp/lib/*.c ../../vsp/lib/*.h) $(V)/vdec.h $(V)/vdec_kmd.h $(V)/vdpu383/vdpu383_check.h $(LIB) $(PARSE)
 	$(CC) $(CFLAGS) -o $@ test.c fakekmd.c $(V)/vdec.c $(LIB) $(PARSE)
 
 # reglog.md5: one line per run, "stream frames md5 [options]".
 run: vdec-host
+	@# the Unisoc T618 VSP backend (video/vdec_vsp.c), in memory: H.264 only
+	@D3D10UMD_VSP_FAKE=1 ./vdec-host $(D)/testsrc-176x144-high.264 --log vsp-h264.txt
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o"; ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --log reglog-$$s.txt; \
 	done

@@ -96,6 +96,7 @@ typedef struct vdec_picture {
 #define VDEC_PATH_DIRECT    1   /* \\.\VDPU383 opened by this process (UserAccess) */
 #define VDEC_PATH_KMD       2   /* through maliwddm, MW_ESCAPE_VDEC_CALL */
 #define VDEC_PATH_MEM       3   /* the fake in ordinary memory (CI) */
+#define VDEC_PATH_VSP       4   /* \\.\WinsocVsp (Unisoc T618 VSP, video/vdec_vsp.c) */
 
 typedef struct vdec_stats {
     unsigned pictures;          /* decoded by this process */

@@ -20,6 +20,7 @@ on:
       - 'tools/windows/fl11test.cpp'
       - 'tools/windows/vdectest/**'
       - 'video/**'
+      - 'vsp/lib/**'
   workflow_dispatch:
 
 permissions:
@@ -64,6 +65,9 @@ jobs:
           git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
           # The video decoder backend and the VDPU383 register builder (0078).
           Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          # The Unisoc T618 VSP library (video/vdec_vsp.c includes ../vsp/lib).
+          New-Item -ItemType Directory -Force mesa\src\gallium\frontends\d3d10umd\vsp | Out-Null
+          Copy-Item -Recurse vsp\lib mesa\src\gallium\frontends\d3d10umd\vsp\lib
           Get-ChildItem mesa-patches -Filter *.patch -ErrorAction SilentlyContinue | Sort-Object Name | ForEach-Object {
             Write-Host "applying $($_.Name)"
             git -C mesa apply --whitespace=nowarn $_.FullName
@@ -216,6 +220,9 @@ jobs:
           git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
           # The video decoder backend and the VDPU383 register builder (0078).
           Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          # The Unisoc T618 VSP library (video/vdec_vsp.c includes ../vsp/lib).
+          New-Item -ItemType Directory -Force mesa\src\gallium\frontends\d3d10umd\vsp | Out-Null
+          Copy-Item -Recurse vsp\lib mesa\src\gallium\frontends\d3d10umd\vsp\lib
           Copy-Item -Recurse win32-compat mesa\include\win32-compat
           Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
           Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
@@ -878,6 +885,9 @@ jobs:
           git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
           # The video decoder backend and the VDPU383 register builder (0078).
           Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          # The Unisoc T618 VSP library (video/vdec_vsp.c includes ../vsp/lib).
+          New-Item -ItemType Directory -Force mesa\src\gallium\frontends\d3d10umd\vsp | Out-Null
+          Copy-Item -Recurse vsp\lib mesa\src\gallium\frontends\d3d10umd\vsp\lib
           Copy-Item -Recurse win32-compat mesa\include\win32-compat
           Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
           Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
@@ -1149,6 +1159,9 @@ jobs:
           git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
           # The video decoder backend and the VDPU383 register builder (0078).
           Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          # The Unisoc T618 VSP library (video/vdec_vsp.c includes ../vsp/lib).
+          New-Item -ItemType Directory -Force mesa\src\gallium\frontends\d3d10umd\vsp | Out-Null
+          Copy-Item -Recurse vsp\lib mesa\src\gallium\frontends\d3d10umd\vsp\lib
           Copy-Item -Recurse win32-compat mesa\include\win32-compat
           Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
           Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
@@ -1347,6 +1360,9 @@ jobs:
         run: |
           git clone --depth 1 --branch $env:MESA_TAG $env:MESA_URL mesa
           Copy-Item -Recurse video mesa\src\gallium\frontends\d3d10umd\video
+          # The Unisoc T618 VSP library (video/vdec_vsp.c includes ../vsp/lib).
+          New-Item -ItemType Directory -Force mesa\src\gallium\frontends\d3d10umd\vsp | Out-Null
+          Copy-Item -Recurse vsp\lib mesa\src\gallium\frontends\d3d10umd\vsp\lib
           Copy-Item -Recurse win32-compat mesa\include\win32-compat
           Copy-Item include\malikm_ioctl.h mesa\include\win32-compat\
           Copy-Item include\maliwddm_abi.h mesa\include\win32-compat\
