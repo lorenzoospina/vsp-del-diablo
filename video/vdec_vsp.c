@@ -53,7 +53,20 @@ typedef struct vsp_be {
 
 static int g_vsp_fake = -1;
 static int g_vsp_via;                       /* 0 nada, 1 maliwddm (MW_ESCAPE_VSP_CALL), 2 \\.\WinsocVsp directo */
-static volatile long g_vsp_en_uso;          /* un decodificador VSP por proceso (WinsocVsp es exclusivo) */
+/* Un motor por proceso (WinsocVsp es exclusivo), compartido por los decodificadores: Chrome/Edge crea el
+ * decodificador de verdad (1920x1088) ANTES de destruir el de prueba (1920x1080). La sesion se abre con el
+ * primero y se cierra con el ultimo; la memoria se mapea con el primer cuadro. El puente DXVA no guarda nada
+ * entre cuadros, asi que compartirlo no mezcla videos; el candado hace que el VSP haga un trabajo a la vez. */
+static vsp_be *g_motor;
+static int g_motor_refs;
+#ifdef _WIN32
+static SRWLOCK g_motor_lock = SRWLOCK_INIT;
+#define VSPB_LOCK()   AcquireSRWLockExclusive(&g_motor_lock)
+#define VSPB_UNLOCK() ReleaseSRWLockExclusive(&g_motor_lock)
+#else
+#define VSPB_LOCK()   ((void)0)
+#define VSPB_UNLOCK() ((void)0)
+#endif
 
 static int vspb_es_fake(void)
 {
@@ -286,13 +299,14 @@ static void vspb_destruir(vsp_be *b)
 {
     if (!b)
         return;
-    vspb_cerrar(b);
-    free(b);
-#ifdef _WIN32
-    InterlockedExchange(&g_vsp_en_uso, 0);
-#else
-    g_vsp_en_uso = 0;
-#endif
+    VSPB_LOCK();
+    if (b == g_motor && --g_motor_refs <= 0) {
+        vspb_cerrar(b);                     /* el ultimo decodificador: suelta el VSP */
+        free(b);
+        g_motor = NULL;
+        g_motor_refs = 0;
+    }
+    VSPB_UNLOCK();
 }
 
 static int vspb_abrir(vsp_be *b, char *err, size_t errlen)
@@ -302,16 +316,25 @@ static int vspb_abrir(vsp_be *b, char *err, size_t errlen)
         /* exclusivo: el driver tiene un solo juego de mapeos */
         b->dev = CreateFileW(L"\\\\.\\WinsocVsp", GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
         if (b->dev == INVALID_HANDLE_VALUE) {
-            set_err(err, errlen, "\\\\.\\WinsocVsp did not open (%u; another decoder has it?)", (unsigned)GetLastError(), 0);
+            set_err(err, errlen, "\\\\.\\WinsocVsp did not open (%u; another process has it?)", (unsigned)GetLastError(), 0);
             b->dev = NULL;
             return -1;
         }
     }
+#else
+    (void)err; (void)errlen;
 #endif
     b->abierto = 1;                         /* por maliwddm, la sesion se abre con la primera llamada */
+    return 0;
+}
+
+/* el buffer del bitstream, con el primer cuadro (el decodificador de prueba de Chrome no gasta nada) */
+static int vspb_stream(vsp_be *b, char *err, size_t errlen)
+{
+    if (b->strm.cpu)
+        return 0;
     if (vspb_mapear(b, VSPB_STREAM, &b->strm)) {
-        set_err(err, errlen, "VSP bitstream buffer not mapped (busy: another decoder has the VSP?)", 0, 0);
-        vspb_cerrar(b);
+        set_err(err, errlen, "VSP bitstream buffer not mapped (busy: another process has the VSP?)", 0, 0);
         return -1;
     }
     return 0;
@@ -324,28 +347,23 @@ static vsp_be *vspb_crear(unsigned w, unsigned h, char *err, size_t errlen)
         set_err(err, errlen, "the VSP decodes up to 1920 wide (asked %ux%u)", w, h);
         return NULL;
     }
-#ifdef _WIN32
-    if (InterlockedCompareExchange(&g_vsp_en_uso, 1, 0) != 0) {
-#else
-    if (g_vsp_en_uso) {
-#endif
-        set_err(err, errlen, "this process already has a VSP decoder", 0, 0);
-        return NULL;
+    VSPB_LOCK();
+    if (!g_motor) {
+        b = (vsp_be *)calloc(1, sizeof(*b));
+        if (b) {
+            vsp_dxva_init(&b->x);
+            if (vspb_abrir(b, err, errlen)) {
+                free(b);
+                b = NULL;
+            }
+        }
+        g_motor = b;
+        g_motor_refs = 0;
     }
-#ifndef _WIN32
-    g_vsp_en_uso = 1;
-#endif
-    b = (vsp_be *)calloc(1, sizeof(*b));
-    if (!b) {
-        g_vsp_en_uso = 0;
-        return NULL;
-    }
-    vsp_dxva_init(&b->x);
-    if (vspb_abrir(b, err, errlen)) {
-        free(b);
-        g_vsp_en_uso = 0;
-        return NULL;
-    }
+    b = g_motor;
+    if (b)
+        g_motor_refs++;
+    VSPB_UNLOCK();
     return b;
 }
 
@@ -424,8 +442,21 @@ static int vspb_ejecutar(vsp_be *b, char *err, size_t errlen)
 }
 
 /* Un cuadro H.264 completo (todos sus slices en bitstream, con start codes). */
+static int vspb_h264_1(vsp_be *b, const V383_DXVA_PicParams_H264 *pp, const V383_DXVA_Qmatrix_H264 *qm,
+                       const uint8_t *bs, unsigned len, vdec_picture *out, char *err, size_t errlen);
+
 static int vspb_h264(vsp_be *b, const V383_DXVA_PicParams_H264 *pp, const V383_DXVA_Qmatrix_H264 *qm,
                      const uint8_t *bs, unsigned len, vdec_picture *out, char *err, size_t errlen)
+{
+    int r;
+    VSPB_LOCK();
+    r = vspb_h264_1(b, pp, qm, bs, len, out, err, errlen);
+    VSPB_UNLOCK();
+    return r;
+}
+
+static int vspb_h264_1(vsp_be *b, const V383_DXVA_PicParams_H264 *pp, const V383_DXVA_Qmatrix_H264 *qm,
+                       const uint8_t *bs, unsigned len, vdec_picture *out, char *err, size_t errlen)
 {
     uint32_t pos = 0, ini, lg, ns = 0, cur, i;
     int r;
@@ -436,6 +467,8 @@ static int vspb_h264(vsp_be *b, const V383_DXVA_PicParams_H264 *pp, const V383_D
         return -1;
     }
     if (vspb_geometria(b, pp->wFrameWidthInMbsMinus1 + 1u, pp->wFrameHeightInMbsMinus1 + 1u, err, errlen))
+        return -1;
+    if (vspb_stream(b, err, errlen))
         return -1;
     cur = V383_PIC_INDEX(pp->CurrPic);
     if (vspb_superficie(b, cur, err, errlen))
