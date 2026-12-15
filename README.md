@@ -18,13 +18,15 @@ originales intactos), con el port a la T618 y el trabajo nuevo del VSP.
 | `vsp/herramientas` | `vspdec` (decodifica un .h264 completo en la tablet), `vsppruebam`, `armar_h265.py` (cerebro HEVC en Python, laboratorio). |
 | `video/` | Backend de video del UMD (DXVA / D3D11 Video). Aquí va el backend VSP. |
 
-## Estado (dic-2026)
+## Estado (14-dic-2026)
 
-- H.264 en el VSP: I/P/B, pirámide de B, pesos explícitos, direct temporal, CRF, CAVLC/CABAC, matrices de escalado,
-  open-GOP: **idéntico bit a bit a ffmpeg**. 1080p ≈ 11 ms por cuadro en el hardware (límite de ancho del VSP: 1920).
-- MFT de Media Foundation: funciona cargado directamente (1080p ≈ 15 ms/cuadro con copia); Windows aún no lo elige solo.
+- **Edge decodifica H.264 con el VSP**, con su sandbox, por D3D11 Video: el UMD manda cada trabajo a maliwddm
+  (`MW_ESCAPE_VSP_CALL`, `drivers/maliwddm/vspproxy.c`) y este a WinsocVsp.sys de kernel a kernel.
+  1920x810 a 60 fps en bucle: ~64 cuadros/s por el VSP con Edge en 43 % de un nucleo; por software, 163 %.
+- H.264 en el VSP: I/P/B, piramide de B, pesos, direct temporal, CRF, CAVLC/CABAC, matrices de escalado, open-GOP:
+  **identico bit a bit a ffmpeg** (tambien por D3D11 Video, 1080p ~15 ms por cuadro). Ancho maximo 1920.
+- Pendiente: varios slices por cuadro (deblocking en el borde), cero copias, Steam/Chrome sin probar.
 - HEVC y VP9: registros, CABAC, listas de escalado, tablas de probabilidad y contadores descifrados; falta probar en hardware.
-- Siguiente: backend VSP en `video/vdec.c` para DXVA (lo que usan Chrome/Edge/Steam).
 
 ## Reglas del proyecto
 
