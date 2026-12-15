@@ -55,17 +55,25 @@ def qidx(h, seg):
     if h['seg_enabled'] and h['seg_%d' % seg][0] & 1:
         d = h['seg_%d' % seg][1][0]; q = clamp(d if h['seg_abs_delta'] else q + d, 0, 255)
     return q
-def registros(h):
+def registros(h, prev=None):
+    # prev = hdr del cuadro decodificado justo antes (None en el primero). Bits deducidos de las trazas de real360 (40/40 cuadros):
+    #  bit26: vectores del cuadro anterior usables (libvpx use_prev_frame_mvs: anterior mostrado, mismo tamano, sin error_res)
+    #  bits17-19,22: el cuadro anterior fue inter (no clave ni intra_only)
+    #  bit16: sign_bias de ALTREF (adapt360 cuadro 19: compuesta posible pero no usada); bit12: modo SELECT (comp_pred_mode == 2)
     W, H = h['width'], h['height']; intra = h['frame_type'] == 0 or h['intra_only']
     sbc, sbr = (W + 63) // 64, (H + 63) // 64
     r = {}
     r[0x1020] = 0x11000106 | ((0 if intra else 1) << 16)
     r[0x1024] = (al(H, 64) // 32) << 8 | al(W, 64) // 32
-    r[0x103c] = 0x80000000 | sbc * sbr
-    r[0x1048] = (h['seg_enabled'] | h['seg_update_map'] << 1 | h['seg_temporal_update'] << 2) | (h['tx_mode'] & 3) << 5 | \
-                h['interp_filter'] << 8 | (0 if intra else h['allow_hp']) << 23 | 1 << 25 | (0 if intra or h['error_resilient'] else 1) << 26 | \
-                (1 if intra else 0) << 27 | h['frame_parallel'] << 28 | h['error_resilient'] << 29
+    r[0x103c] = (0x80000000 if h['filter_level'] else 0) | sbc * sbr     # bit31: filtro de bloques activo (Samsung lo apaga con filter_level 0)
+    prev_ok = prev is not None and prev['show_frame'] and prev['width'] == h['width'] and prev['height'] == h['height'] and not prev['intra_only']
+    prev_inter = prev is not None and prev['frame_type'] != 0 and not prev['intra_only']
+    r[0x1048] = (h['seg_enabled'] | h['seg_update_map'] << 1 | h['seg_temporal_update'] << 2) | (h['tx_mode'] & 7) << 5 | \
+                h['interp_filter'] << 8 | (0 if intra else h['allow_hp']) << 23 | 1 << 25 | (0 if intra or h['error_resilient'] or not prev_ok else 1) << 26 | \
+                (1 if intra else 0) << 27 | h['frame_parallel'] << 28 | h['error_resilient'] << 29 | \
+                (0 if intra or not prev_inter else 0x4E0000) | (0 if intra else (h['sign_bias'][3] & 1) << 16 | (h['comp_pred_mode'] == 2) << 12)
     r[0x1180] = H << 16 | W
+    r[0x104c] = sum((h['seg_%d' % k][0] & 15) << (4 * k) for k in range(8)) if h['seg_enabled'] else 0   # funciones activas por segmento
     for s in range(8):
         lv = nivel_lf(h, s)
         r[0x1200 + 8*s] = lv[0] | lv[1] << 8 | lv[2] << 16 | lv[3] << 24

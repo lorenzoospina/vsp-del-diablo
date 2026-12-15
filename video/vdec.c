@@ -75,6 +75,7 @@ struct vsp_be;
 
 struct vdec {
     struct vsp_be *vsp;                 /* backend VSP (Unisoc T618, vdec_vsp.c); NULL con la VDPU383 */
+    struct VspVp9Estado *vsp9;          /* VSP, VP9: contextos de probabilidades de este decodificador */
     vdec_codec codec;
     vdec_options opt;
     unsigned max_w, max_h;
@@ -1043,8 +1044,8 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         return NULL;
     }
     if (g_path == VDEC_PATH_VSP) {
-        if (codec != VDEC_CODEC_H264) {
-            set_err(err, errlen, "the VSP backend decodes H.264 only (codec %u)", (unsigned)codec, 0);
+        if (codec != VDEC_CODEC_H264 && codec != VDEC_CODEC_VP9) {
+            set_err(err, errlen, "the VSP backend decodes H.264 and VP9 only (codec %u)", (unsigned)codec, 0);
             return NULL;
         }
         d = (vdec *)calloc(1, sizeof(*d));
@@ -1053,8 +1054,17 @@ vdec *vdec_create(vdec_codec codec, unsigned width, unsigned height, const vdec_
         d->codec = codec;
         if (opt)
             d->opt = *opt;
+        if (codec == VDEC_CODEC_VP9) {
+            d->vsp9 = (struct VspVp9Estado *)calloc(1, sizeof(*d->vsp9));
+            if (!d->vsp9) {
+                free(d);
+                return NULL;
+            }
+            vsp_vp9_reiniciar(d->vsp9);
+        }
         d->vsp = vspb_crear(width ? width : 16, height ? height : 16, err, errlen);
         if (!d->vsp) {
+            free(d->vsp9);
             free(d);
             return NULL;
         }
@@ -1144,6 +1154,7 @@ void vdec_destroy(vdec *d)
         return;
     if (d->vsp) {
         vspb_destruir(d->vsp);
+        free(d->vsp9);
         free(d);
         return;
     }
@@ -1457,6 +1468,14 @@ int vdec_vp9_decode(vdec *d, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *f
         set_err(err, errlen, "VP9 profile 0 only (bit depth %u, profile %u)", pp->BitDepthMinus8Luma + 8u,
                 pp->profile);
         goto fail;
+    }
+    if (d->vsp) {
+        if (vspb_vp9(d->vsp, d->vsp9, pp, frame, frame_len, out, err, errlen))
+            goto fail;
+        d->pictures++;
+        g_stats.pictures++;
+        d->have_tgt = 0;
+        return 0;
     }
     if (pp->width > d->max_w || pp->height > d->max_h || !pp->width || !pp->height) {
         set_err(err, errlen, "frame %ux%u does not fit the decoder", pp->width, pp->height);

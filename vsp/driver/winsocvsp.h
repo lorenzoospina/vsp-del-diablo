@@ -27,10 +27,23 @@ typedef struct {
 #define VSP_MAX_ESCR 1400
 typedef struct {
     unsigned long n;
-    unsigned long frecuencia;   /* 0 = 256 MHz, 1 = 307.2, 2 = 384 */
+    unsigned long frecuencia;   /* banderas (NUNCA frecuencias): bits 0-2 de prueba; VSP_B_ACUMULAR, VSP_B_CONTADORES */
     unsigned short off[VSP_MAX_ESCR];
     unsigned long  val[VSP_MAX_ESCR];
 } VSP_TRABAJO;
+
+/* v4: trabajos grandes (VP9 carga ~1700 escrituras de tablas por cuadro) y los contadores de VP9 */
+#define IOCTL_VSP_EJECUTAR_G VSP_IOCTL(6)   /* entrada y salida: VSP_TRABAJO_G (la salida, 24 ULONG de diagnostico como IOCTL 3) */
+#define IOCTL_VSP_CONTADORES VSP_IOCTL(7)   /* salida: VSP_NCONT ULONG leidos de 0x10000.. (conteos de simbolos de VP9) */
+#define VSP_MAX_ESCR_G 4096
+#define VSP_NCONT      3302
+#define IOCTL_VSP_SONDA      VSP_IOCTL(8)   /* prueba del VAU: buffer propio fuera de la ventana */
+typedef struct {
+    unsigned long n;
+    unsigned long frecuencia;   /* banderas de prueba (nunca frecuencias) */
+    unsigned short off[VSP_MAX_ESCR_G];
+    unsigned long  val[VSP_MAX_ESCR_G];
+} VSP_TRABAJO_G;
 
 typedef struct {
     unsigned long version;      /* version del driver */
@@ -38,6 +51,13 @@ typedef struct {
     unsigned long pwr_estado;   /* PMU+0xBC bits 15:8 */
     unsigned long irqs;         /* interrupciones atendidas */
     unsigned long timeouts;
+    unsigned long tabla_ppn;    /* pagina fisica de la tabla del IOMMU */
 } VSP_INFO;
 
+/* Por IOCTL_VSP_EJECUTAR (el unico que deja pasar maliwddm, con su tamano fijo) para VP9:
+ *  VSP_B_ACUMULAR: guardar las escrituras sin ejecutar; el siguiente EJECUTAR normal corre todo junto (hasta 4096).
+ *  VSP_B_CONTADORES: no ejecuta; devuelve el trozo k = (banderas >> 10) & 1 de los contadores (VSP_NCONT_TROZO ULONG). */
+#define VSP_B_ACUMULAR    0x100u
+#define VSP_B_CONTADORES  0x200u
+#define VSP_NCONT_TROZO   1651u
 #endif

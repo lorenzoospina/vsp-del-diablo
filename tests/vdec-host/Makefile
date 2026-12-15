@@ -18,8 +18,9 @@ vdec-host: test.c fakekmd.c fakekmd.h $(V)/vdec.c $(V)/vdec_vsp.c $(V)/vsp_kmd.h
 
 # reglog.md5: one line per run, "stream frames md5 [options]".
 run: vdec-host
-	@# the Unisoc T618 VSP backend (video/vdec_vsp.c), in memory: H.264 only
+	@# the Unisoc T618 VSP backend (video/vdec_vsp.c), in memory: H.264 and VP9
 	@D3D10UMD_VSP_FAKE=1 ./vdec-host $(D)/testsrc-176x144-high.264 --log vsp-h264.txt
+	@D3D10UMD_VSP_FAKE=1 ./vdec-host $(D)/testsrc-176x144-p0.ivf --log vsp-vp9.txt
 	@set -e; grep -v '^#' reglog.md5 | while read s f m o; do \
 	  echo "== $$s $$o"; ./vdec-host $(D)/$$s --frames $$f --reglog-md5 $$m $$o --log reglog-$$s.txt; \
 	done

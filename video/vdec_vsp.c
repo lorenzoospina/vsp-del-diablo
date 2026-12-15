@@ -6,7 +6,9 @@
  *   PicParams + slices de la app -> vsp/lib/vsp_h264_dxva.c (escrituras de registros) -> IOCTL_VSP_EJECUTAR.
  * Version 1: copia. El VSP escribe en superficies propias (NV12, paso = ancho en MBs * 16, UV justo despues
  * de Y) y vdec entrega el puntero (vdec_picture.data) para que el UMD lo copie a la textura.
- * Limites del VSP: solo H.264 8 bits 4:2:0 progresivo, ancho <= 1920. No toca reguladores ni frecuencias.
+ * VP9 perfil 0 (15-dic): vsp/lib/vsp_vp9.c lee la cabecera comprimida y adapta las probabilidades en la CPU con
+ * los contadores del VSP; el trabajo de cada cuadro (~1800 escrituras) va en dos llamadas (VSP_B_ACUMULAR).
+ * Limites del VSP: H.264 8 bits 4:2:0 progresivo y VP9 perfil 0, ancho <= 1920. No toca reguladores ni frecuencias.
  *
  * Prueba sin hardware (CI): D3D10UMD_VSP_FAKE=1 -> memoria normal, sin ejecutar nada.
  * SPDX-License-Identifier: GPL-2.0-only
@@ -17,6 +19,8 @@
 #include "../vsp/lib/vsp_h264_parse.c"
 #include "../vsp/lib/vsp_h264.c"
 #include "../vsp/lib/vsp_h264_dxva.c"
+#include "../vsp/lib/vsp_vp9_tablas.c"
+#include "../vsp/lib/vsp_vp9.c"
 
 
 #include "vsp_kmd.h"
@@ -44,7 +48,8 @@ typedef struct vsp_be {
     VspEscrituras esc;
     vspb_trabajo trab;
     VSP_KMD_CALL call;                      /* camino por maliwddm */
-    vspb_region strm, grupo[VSPB_GRUPOS];
+    vspb_region strm, grupo[VSPB_GRUPOS], vp9buf;     /* vp9buf: vectores, mapa de segmentos y franja entre tiles */
+    VspVp9Escr esc9;
     uint32_t w_mbs, h_mbs, tam_y, tam_nv12, tam_mv, tam_slot;
     VspSlotDir surf[VSP_DXVA_MAX_SURF];
     uint8_t *cpu[VSP_DXVA_MAX_SURF];
@@ -292,6 +297,7 @@ static void vspb_cerrar(vsp_be *b)
     for (i = 0; i < VSPB_GRUPOS; i++)
         vspb_soltar(&b->grupo[i]);
     vspb_soltar(&b->strm);
+    vspb_soltar(&b->vp9buf);
     b->fake_iova = 0;
 }
 
@@ -518,4 +524,192 @@ static int vspb_h264_1(vsp_be *b, const V383_DXVA_PicParams_H264 *pp, const V383
     out->width = b->w_mbs * 16u;
     out->height = b->h_mbs * 16u;
     return 0;
+}
+
+/* ---- VP9 perfil 0 ---- */
+#define VSPB_VP9_PPA    (4u << 20)          /* vectores del cuadro (lo escribe el cuadro y lo lee el siguiente) */
+#define VSPB_VP9_SEG    (512u << 10)        /* mapa de segmentos */
+
+/* El trabajo de un tile: en trozos de VSP_KMD_ESCR; todos menos el ultimo se acumulan en el driver. */
+static int vspb_ejecutar9(vsp_be *b, const VspVp9Escr *e, char *err, size_t errlen)
+{
+    uint32_t hecho = 0, k, raw;
+    unsigned r;
+    if (vspb_es_fake())
+        return 0;
+    while (hecho < e->n) {
+        uint32_t n = e->n - hecho > VSP_KMD_ESCR ? VSP_KMD_ESCR : e->n - hecho;
+        b->trab.n = n;
+        b->trab.banderas = hecho + n < e->n ? 0x100u : 0;     /* VSP_B_ACUMULAR (winsocvsp.h) */
+        for (k = 0; k < n; k++) {
+            b->trab.off[k] = e->off[hecho + k];
+            b->trab.val[k] = e->val[hecho + k];
+        }
+        r = vspb_llamar(b, VSP_KMD_EJECUTAR, &b->trab, sizeof(b->trab), &b->trab, sizeof(b->trab));
+        if (r) {
+            set_err(err, errlen, "IOCTL_VSP_EJECUTAR failed (0x%x; WinsocVsp v6 or later?)", r, 0);
+            return -1;
+        }
+        hecho += n;
+    }
+    raw = b->trab.n;
+    if ((raw & 0x80002034u) != 4u) {                     /* 0x2000: el IOMMU bloqueo un acceso fuera de la ventana */
+        set_err(err, errlen, "VSP INT_RAW 0x%08x (VP9)", raw, 0);
+        return -1;
+    }
+    return 0;
+}
+
+/* los contadores de simbolos del cuadro (dos trozos, VSP_B_CONTADORES) */
+static int vspb_contadores9(vsp_be *b, uint32_t *cont)
+{
+    uint32_t k, i;
+    for (k = 0; k < 2; k++) {
+        b->trab.n = 0;
+        b->trab.banderas = 0x200u | k << 10;
+        if (vspb_llamar(b, VSP_KMD_EJECUTAR, &b->trab, sizeof(b->trab), &b->trab, sizeof(b->trab)))
+            return -1;
+        for (i = 0; i < 1651u && k * 1651u + i < VSP_VP9_NCONT; i++)
+            cont[k * 1651u + i] = ((const uint32_t *)&b->trab)[i];
+    }
+    return 0;
+}
+
+static void vspb_cab9(const V383_DXVA_PicParams_VP9 *pp, VspVp9Cab *c)
+{
+    unsigned i, j;
+    memset(c, 0, sizeof(*c));
+    c->ancho = pp->width; c->alto = pp->height;
+    c->clave = V383_VP9_FRAME_TYPE(pp) == 0;
+    c->mostrar = (uint8_t)V383_VP9_SHOW_FRAME(pp);
+    c->err_res = (uint8_t)V383_VP9_ERROR_RESILIENT(pp);
+    c->intra_only = (uint8_t)V383_VP9_INTRA_ONLY(pp);
+    c->refrescar_ctx = (uint8_t)V383_VP9_REFRESH_CTX(pp);
+    c->paralelo = (uint8_t)V383_VP9_PARALLEL_MODE(pp);
+    c->idx_ctx = (uint8_t)V383_VP9_FRAME_CTX_IDX(pp);
+    c->reset_ctx = (uint8_t)V383_VP9_RESET_CTX(pp);
+    c->alta_prec = (uint8_t)V383_VP9_ALLOW_HP_MV(pp);
+    c->filtro_interp = pp->interp_filter;
+    c->nivel_lf = (uint8_t)pp->filter_level;
+    c->nitidez = (uint8_t)pp->sharpness_level;
+    c->lf_deltas = (uint8_t)V383_VP9_LF_DELTA_ENABLED(pp);
+    for (i = 0; i < 4; i++) { c->ref_deltas[i] = pp->ref_deltas[i]; c->signo_ref[i] = pp->ref_frame_sign_bias[i]; }
+    for (i = 0; i < 2; i++) c->mode_deltas[i] = pp->mode_deltas[i];
+    c->q_base = pp->base_qindex;
+    c->dq_y_dc = pp->y_dc_delta_q; c->dq_uv_dc = pp->uv_dc_delta_q; c->dq_uv_ac = pp->uv_ac_delta_q;
+    c->seg_on = (uint8_t)V383_VP9_SEG_ENABLED(pp);
+    c->seg_mapa = (uint8_t)V383_VP9_SEG_UPDATE_MAP(pp);
+    c->seg_temporal = (uint8_t)V383_VP9_SEG_TEMPORAL(pp);
+    c->seg_abs = (uint8_t)V383_VP9_SEG_ABS_DELTA(pp);
+    memcpy(c->seg_arbol, pp->stVP9Segments.tree_probs, 7);
+    memcpy(c->seg_pred, pp->stVP9Segments.pred_probs, 3);
+    for (i = 0; i < 8; i++) {
+        c->seg_mascara[i] = pp->stVP9Segments.feature_mask[i];
+        for (j = 0; j < 4; j++) c->seg_datos[i][j] = pp->stVP9Segments.feature_data[i][j];
+    }
+    c->log2_tiles = pp->log2_tile_cols; c->log2_filas = pp->log2_tile_rows;
+    c->bytes_cab = pp->uncompressed_header_size_byte_aligned;
+    c->tam_part1 = pp->first_partition_size;
+}
+
+static int vspb_vp9_1(vsp_be *b, VspVp9Estado *st, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *frame,
+                      unsigned len, vdec_picture *out, char *err, size_t errlen)
+{
+    static uint32_t cont[VSP_VP9_NCONT];
+    VspVp9Cab c;
+    VspVp9Tile tl[VSP_VP9_MAX_TILES];
+    VspVp9Dir dd;
+    uint32_t nt, i, cur, w64, h64;
+    int r;
+
+    vspb_cab9(pp, &c);
+    if (!c.ancho || !c.alto || c.ancho > VSP_DXVA_MAX_ANCHO || c.alto > 1088) {
+        set_err(err, errlen, "VP9 %ux%u (the VSP takes up to 1920x1088)", c.ancho, c.alto);
+        return -1;
+    }
+    w64 = (c.ancho + 63u) & ~63u; h64 = (c.alto + 63u) & ~63u;
+    if (vspb_geometria(b, w64 / 16u, h64 / 16u, err, errlen) || vspb_stream(b, err, errlen))
+        return -1;
+    if (!b->vp9buf.cpu) {
+        if (vspb_mapear(b, VSPB_VP9_PPA + VSPB_VP9_SEG + h64 * 48u + 4096u, &b->vp9buf)) {
+            set_err(err, errlen, "VP9 buffers not mapped", 0, 0);
+            return -1;
+        }
+        memset(b->vp9buf.cpu, 0, b->vp9buf.tam);
+        vspb_cache_op(b, b->vp9buf.iova, b->vp9buf.tam, 1);
+    }
+    if (len + 0x400u + 64u > b->strm.tam) {
+        set_err(err, errlen, "VP9 frame of %u bytes (the VSP buffer takes %u)", len, b->strm.tam - 0x440u);
+        return -1;
+    }
+    cur = V383_PIC_INDEX(pp->CurrPic);
+    if (vspb_superficie(b, cur, err, errlen))
+        return -1;
+    for (i = 0; i < 3; i++)
+        if (!V383_VP9_NO_SURFACE(pp->frame_refs[i]) && vspb_superficie(b, V383_PIC_INDEX(pp->frame_refs[i]), err, errlen))
+            return -1;
+    r = vsp_vp9_empezar(st, &c, frame, len);
+    if (!r)
+        r = vsp_vp9_tiles(&c, frame, len, tl, &nt);
+    if (r) {
+        set_err(err, errlen, r == VSP_VP9_E_NO ? "VP9 frame the VSP does not take (lossless or tile rows)" :
+                "VP9 header could not be read", 0, 0);
+        vsp_vp9_terminar(st, &c, NULL);
+        return -1;
+    }
+    memcpy(b->strm.cpu, frame, len);
+    memset(b->strm.cpu + len, 0, 0x400u + 64u);          /* el VSP lee hasta 0x400 bytes de mas */
+    vspb_cache_op(b, b->strm.iova, len + 0x440u, 1);
+    dd.flujo = b->strm.iova; dd.y = b->surf[cur].y; dd.uv = b->surf[cur].uv;
+    for (i = 0; i < 3; i++) {
+        unsigned ri = V383_VP9_NO_SURFACE(pp->frame_refs[i]) ? cur : V383_PIC_INDEX(pp->frame_refs[i]);
+        dd.ref_y[i] = b->surf[ri].y; dd.ref_uv[i] = b->surf[ri].uv;
+    }
+    dd.ppa = b->vp9buf.iova; dd.seg = b->vp9buf.iova + VSPB_VP9_PPA; dd.borde = dd.seg + VSPB_VP9_SEG;
+    for (i = 0; i < nt; i++) {
+        if (vsp_vp9_trabajo(st, &c, tl, i, &dd, &b->esc9)) {
+            set_err(err, errlen, "VP9 tile %u: too many register writes", i, 0);
+            vsp_vp9_terminar(st, &c, NULL);
+            return -1;
+        }
+        if (vspb_ejecutar9(b, &b->esc9, err, errlen)) {
+            vsp_vp9_terminar(st, &c, NULL);
+            return -1;
+        }
+    }
+    if (!c.err_res && !c.paralelo && !vspb_es_fake()) {
+        if (vspb_contadores9(b, cont)) {
+            set_err(err, errlen, "VP9 counters could not be read", 0, 0);
+            vsp_vp9_terminar(st, &c, NULL);
+            return -1;
+        }
+        vsp_vp9_terminar(st, &c, cont);
+    } else
+        vsp_vp9_terminar(st, &c, NULL);
+    vspb_cache_op(b, b->surf[cur].y, b->tam_y * 3u / 2u, 2);
+    if (vspb_es_fake()) {                                /* el patron del decodificador falso (tests/vdec-host) */
+        uint8_t *y = b->cpu[cur], *cc = y + b->tam_y;
+        memset(y, vdec_fake_luma(pp->StatusReportFeedbackNumber), b->tam_y);
+        for (i = 0; i + 1 < b->tam_y / 2; i += 2) {
+            cc[i] = vdec_fake_chroma(cur);
+            cc[i + 1] = vdec_fake_chroma_v(cur);
+        }
+    }
+    out->in_target = 0;
+    out->data = b->cpu[cur];
+    out->stride = b->w_mbs * 16u;
+    out->luma_rows = b->h_mbs * 16u;
+    out->width = c.ancho;
+    out->height = c.alto;
+    return 0;
+}
+
+static int vspb_vp9(vsp_be *b, VspVp9Estado *st, const V383_DXVA_PicParams_VP9 *pp, const uint8_t *frame,
+                    unsigned len, vdec_picture *out, char *err, size_t errlen)
+{
+    int r;
+    VSPB_LOCK();
+    r = vspb_vp9_1(b, st, pp, frame, len, out, err, errlen);
+    VSPB_UNLOCK();
+    return r;
 }
